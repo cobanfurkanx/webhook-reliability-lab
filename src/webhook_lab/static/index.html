@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Webhook Reliability Lab — Chaos Console</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #171a21;
+      --border: #262b36;
+      --text: #e6e9ef;
+      --muted: #98a2b3;
+      --accent: #3b82f6;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 48px; }
+    header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 12px; margin-bottom: 22px; }
+    h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 13.5px; margin-top: 4px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; }
+    button {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color .15s, background .15s;
+    }
+    button:hover { border-color: var(--accent); background: #1c2230; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.replay { padding: 4px 10px; font-size: 12px; border-color: var(--ok); color: var(--ok); }
+    .banner {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      margin-bottom: 20px;
+      white-space: pre-wrap;
+      color: #cbd5e1;
+    }
+    .grid { display: grid; grid-template-columns: 1fr; gap: 18px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      overflow-x: auto;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+    .ok { background: rgba(16,185,129,.15); color: var(--ok); }
+    .warn { background: rgba(245,158,11,.15); color: var(--warn); }
+    .err { background: rgba(239,68,68,.15); color: var(--err); }
+    .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Webhook Reliability Lab</h1>
+        <div class="sub">HMAC-SHA256 verification · Idempotency ledger · Monotonic out-of-order state machine · Backoff + DLQ replay</div>
+      </div>
+      <div class="mono sub" id="healthBadge">Checking /health...</div>
+    </header>
+
+    <div class="controls">
+      <button class="primary" onclick="trigger('valid_flow')">1. Valid Payment Lifecycle</button>
+      <button onclick="trigger('duplicate_burst')">2. 3x Duplicate Webhook Burst</button>
+      <button onclick="trigger('out_of_order')">3. Out-of-Order (captured → authorized)</button>
+      <button onclick="trigger('bad_signature')">4. Invalid HMAC Signature (401)</button>
+      <button onclick="trigger('expired_replay')">5. Expired Replay Attack (401)</button>
+      <button onclick="trigger('transient_to_dlq')">6. HTTP 429 Backoff → DLQ</button>
+      <button onclick="refreshState()">Refresh</button>
+    </div>
+
+    <div class="banner" id="lastOutput">Click any chaos scenario above to fire signed webhooks through the pipeline.</div>
+
+    <div class="grid">
+      <section class="card">
+        <h2>Reconciled Payment States <span class="mono sub" id="payCount">0</span></h2>
+        <div id="paymentsWrap"></div>
+      </section>
+      <section class="card">
+        <h2>Dead-Letter Queue (DLQ) <span class="mono sub" id="dlqCount">0</span></h2>
+        <div id="dlqWrap"></div>
+      </section>
+      <section class="card">
+        <h2>Webhook Delivery Ledger <span class="mono sub" id="delCount">0</span></h2>
+        <div id="deliveriesWrap"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function tagClass(st) {
+      if (['processed','replayed','captured','refunded'].includes(st)) return 'ok';
+      if (['retrying','authorized','created'].includes(st)) return 'warn';
+      return 'err';
+    }
+    async function trigger(scenario) {
+      const res = await fetch('/simulate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({scenario})
+      });
+      const data = await res.json();
+      document.getElementById('lastOutput').textContent = JSON.stringify(data, null, 2);
+      await refreshState();
+    }
+    async function replayDlq(id) {
+      const res = await fetch(`/dlq/${id}/replay`, { method: 'POST' });
+      const data = await res.json();
+      document.getElementById('lastOutput').textContent = `Replayed DLQ #${id}:\n` + JSON.stringify(data, null, 2);
+      await refreshState();
+    }
+    async function refreshState() {
+      const [hRes, sRes] = await Promise.all([fetch('/health'), fetch('/state')]);
+      const health = await hRes.json();
+      const state = await sRes.json();
+      document.getElementById('healthBadge').textContent =
+        `status=${health.status} · replay_window=${health.replay_window_seconds}s · max_retries=${health.max_retries}`;
+
+      document.getElementById('payCount').textContent = state.payments.length;
+      document.getElementById('paymentsWrap').innerHTML = state.payments.length
+        ? `<table><thead><tr><th>Payment ID</th><th>Effective State</th><th>Amount</th><th>Seen Events</th><th>Out-of-Order Handled</th></tr></thead><tbody>` +
+          state.payments.map(p => `<tr>
+            <td class="mono">${esc(p.payment_id)}</td>
+            <td><span class="tag ${tagClass(p.effective_state)}">${esc(p.effective_state)}</span></td>
+            <td class="mono">${(p.amount_cents/100).toFixed(2)} ${esc(p.currency)}</td>
+            <td class="mono">${esc(p.seen_events.join(' → '))}</td>
+            <td class="mono">${p.out_of_order_count}</td>
+          </tr>`).join('') + `</tbody></table>`
+        : '<div class="empty">No payments recorded yet.</div>';
+
+      document.getElementById('dlqCount').textContent = state.dlq.length;
+      document.getElementById('dlqWrap').innerHTML = state.dlq.length
+        ? `<table><thead><tr><th>ID</th><th>Event ID</th><th>Payment</th><th>Attempts</th><th>Reason</th><th>Action</th></tr></thead><tbody>` +
+          state.dlq.map(item => `<tr>
+            <td class="mono">#${item.id}</td>
+            <td class="mono">${esc(item.event_id)}</td>
+            <td class="mono">${esc(item.payment_id)}</td>
+            <td class="mono">${item.attempts}</td>
+            <td>${esc(item.reason)}</td>
+            <td>${item.replayed ? '<span class="tag ok">replayed</span>' : `<button class="replay" onclick="replayDlq(${item.id})">Replay</button>`}</td>
+          </tr>`).join('') + `</tbody></table>`
+        : '<div class="empty">Dead-Letter Queue is empty.</div>';
+
+      document.getElementById('delCount').textContent = state.deliveries.length;
+      document.getElementById('deliveriesWrap').innerHTML = state.deliveries.length
+        ? `<table><thead><tr><th>Event ID</th><th>Payment</th><th>Type</th><th>Status</th><th>Attempts</th><th>Dup Hits</th><th>Backoff (s)</th><th>OOO</th></tr></thead><tbody>` +
+          state.deliveries.map(d => `<tr>
+            <td class="mono">${esc(d.event_id)}</td>
+            <td class="mono">${esc(d.payment_id)}</td>
+            <td class="mono">${esc(d.event_type)}</td>
+            <td><span class="tag ${tagClass(d.status)}">${esc(d.status)}</span></td>
+            <td class="mono">${d.attempts}</td>
+            <td class="mono">${d.duplicate_hits}</td>
+            <td class="mono">${d.next_retry_delay_s ?? '-'}</td>
+            <td class="mono">${d.out_of_order ? 'yes' : 'no'}</td>
+          </tr>`).join('') + `</tbody></table>`
+        : '<div class="empty">No webhook deliveries yet.</div>';
+    }
+    refreshState();
+  </script>
+</body>
+</html>
